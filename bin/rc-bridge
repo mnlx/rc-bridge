@@ -1,0 +1,46 @@
+#!/bin/sh
+# rc-bridge: start/stop the supervised text channel and register its MCP.
+# Messaging only — no remote command execution, no screen capture.
+HERE=$(cd "$(dirname "$0")/.." && pwd)
+DIR=${RCB_DIR:-/tmp/rcb}
+
+case "$1" in
+  start-remote)                       # side with no LAN: BLE bridge + agent
+    mkdir -p "$DIR"
+    pkill -f 'relay_agent.py' 2>/dev/null
+    pkill -f "$DIR/bridge" 2>/dev/null; pkill -f 'bridge.swift' 2>/dev/null
+    [ -x "$DIR/bridge" ] || swiftc "$HERE/bridge.swift" -o "$DIR/bridge" 2>/dev/null
+    if [ -x "$DIR/bridge" ]; then nohup "$DIR/bridge" >"$DIR/log" 2>&1 &
+    else nohup swift "$HERE/bridge.swift" >"$DIR/log" 2>&1 & fi
+    nohup python3 "$HERE/relay_agent.py" --side remote --dir "$DIR" >"$DIR/agent.out" 2>&1 &
+    echo "remote: bridge + agent started (dir $DIR)" ;;
+
+  start-main)                         # side on the phone's LAN: agent over HTTP
+    [ -f "$HOME/.config/rc-bridge/env" ] && . "$HOME/.config/rc-bridge/env"
+    : "${RCB_BASE:?set RCB_BASE in ~/.config/rc-bridge/env}"
+    : "${RCB_TOKEN:?set RCB_TOKEN in ~/.config/rc-bridge/env}"
+    mkdir -p "$DIR"
+    pkill -f 'relay_agent.py' 2>/dev/null
+    nohup python3 "$HERE/relay_agent.py" --side main \
+      --base "$RCB_BASE" --token "$RCB_TOKEN" --dir "$DIR" >"$DIR/agent.out" 2>&1 &
+    echo "main: agent started (dir $DIR)" ;;
+
+  stop)
+    pkill -f 'relay_agent.py' 2>/dev/null
+    pkill -f "$DIR/bridge" 2>/dev/null; pkill -f 'bridge.swift' 2>/dev/null
+    echo stopped ;;
+
+  status)
+    echo "procs:"; pgrep -fl 'relay_agent.py|bridge' || echo "  none"
+    echo "agent log:"; tail -n 3 "$DIR/agent.log" 2>/dev/null
+    [ -f "$DIR/log" ] && { echo "bridge log:"; tail -n 3 "$DIR/log"; } ;;
+
+  install-mcp)                        # register the messaging MCP with Claude Code + Codex
+    if command -v claude >/dev/null 2>&1; then
+      claude mcp add --scope user rc-bridge -- python3 "$HERE/mcp_server.py" --dir "$DIR" \
+        && echo "claude: added" || echo "claude: add failed (maybe already present)"
+    else echo "claude: CLI not found, skipped"; fi
+    python3 "$HERE/bin/_codex_mcp.py" "$HERE/mcp_server.py" "$DIR" ;;
+
+  *) echo "usage: rc-bridge {start-main|start-remote|stop|status|install-mcp}" ;;
+esac
