@@ -5,8 +5,10 @@ Runs on both Macs. Adds sequence numbers, per-message ACKs, dedup, in-order
 delivery and automatic retransmit-until-acked on top of the raw link.
 
 Wire frames (one per line through the transport):
-  D <seq> <base64(text)>   data
-  A <seq>                  acknowledgement of a received data frame
+  D <epoch> <seq> <base64(text)>   data
+  A <epoch> <seq>                  acknowledgement of a received data frame
+The epoch is random per process start; the receiver resets its stream when it
+sees a new epoch, so a restart/reboot on either side resyncs cleanly.
 
 User interface (plaintext, one message per line):
   --send-file : append a line here to send it reliably
@@ -82,8 +84,12 @@ class Reliable:
         for p in (send_file, recv_file, log_file):
             open(p, "a").close()
         self.send_off = os.path.getsize(send_file)
+        # a fresh random epoch each process start; the peer resets its receive
+        # stream when it sees a new epoch, so a restart/reboot resyncs cleanly.
+        self.epoch = "%08x" % (int(time.time() * 1000) & 0xffffffff ^ (os.getpid() << 8))
         self.send_seq = 0
         self.pending = {}          # seq -> [b64text, last_sent]
+        self.recv_epoch = None     # peer's current epoch
         self.recv_next = 1         # next in-order seq to deliver
         self.buf = {}              # seq -> text held for in-order delivery
         self.lock = threading.Lock()
@@ -118,18 +124,25 @@ class Reliable:
             self.recv_next += 1
 
     def _handle(self, line):
-        parts = line.split(" ", 2)
-        if parts[0] == "A" and len(parts) >= 2:
-            try: seq = int(parts[1])
+        parts = line.split(" ", 3)
+        if parts[0] == "A" and len(parts) >= 3:
+            ep = parts[1]
+            try: seq = int(parts[2])
             except ValueError: return
-            if seq in self.pending:
+            if ep == self.epoch and seq in self.pending:   # ack for our current epoch
                 self.pending.pop(seq)
                 self.log("acked", seq)
-        elif parts[0] == "D" and len(parts) >= 3:
-            try: seq = int(parts[1])
+        elif parts[0] == "D" and len(parts) >= 4:
+            ep = parts[1]
+            try: seq = int(parts[2])
             except ValueError: return
-            self.tr.send("A %d" % seq)           # always ack (even duplicates)
-            self._deliver(seq, b64d(parts[2]))
+            if ep != self.recv_epoch:                      # peer (re)started: resync
+                self.recv_epoch = ep
+                self.recv_next = 1
+                self.buf = {}
+                self.log("peer epoch", ep)
+            self.tr.send("A %s %d" % (ep, seq))            # always ack (even duplicates)
+            self._deliver(seq, b64d(parts[3]))
 
     def loop(self):
         self.log("agent up")
@@ -140,7 +153,7 @@ class Reliable:
             now = time.time()
             for seq, st in list(self.pending.items()):
                 if now - st[1] >= RTO:
-                    self.tr.send("D %d %s" % (seq, st[0]))
+                    self.tr.send("D %s %d %s" % (self.epoch, seq, st[0]))
                     st[1] = now
                     self.log("tx", seq)
             time.sleep(TICK)
