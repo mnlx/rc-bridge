@@ -1,0 +1,10 @@
+#!/bin/sh
+# rcb: talk over the BLE bridge. send a line, read the inbox, or follow it.
+D=/tmp/rcb
+case "$1" in
+  send) shift; printf '%s\n' "$*" >> "$D/outbox"; echo "sent";;
+  read) tail -n "${2:-30}" "$D/inbox";;
+  watch) tail -f "$D/inbox";;
+  status) tail -n 3 "$D/log";;
+  *) echo "usage: rcb send <msg> | read [n] | watch | status";;
+esac
